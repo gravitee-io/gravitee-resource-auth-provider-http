@@ -25,7 +25,6 @@ import io.gravitee.node.api.utils.NodeUtils;
 import io.gravitee.resource.authprovider.api.Authentication;
 import io.gravitee.resource.authprovider.api.AuthenticationProviderResource;
 import io.gravitee.resource.authprovider.http.configuration.HttpAuthenticationProviderResourceConfiguration;
-import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
@@ -33,9 +32,8 @@ import io.vertx.core.http.*;
 import io.vertx.core.net.ProxyOptions;
 import io.vertx.core.net.ProxyType;
 import java.net.URL;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.BeansException;
@@ -55,11 +53,14 @@ public class HttpAuthenticationProviderResource
 
     private static final String HTTPS_SCHEME = "https";
 
-    private Vertx vertx;
+    // Bounds the connections and the attempts waiting for one: an attempt beyond the queue fails as an authentication failure.
+    static final int MAX_POOL_SIZE = 20;
+    private static final int MAX_WAIT_QUEUE_SIZE = 1000;
+    /** Bounds both opening a connection and waiting for a pooled one. */
+    private static final int CONNECT_TIMEOUT = 10_000;
 
-    private final Map<Context, HttpClient> httpClients = new HashMap<>();
-
-    private HttpClientOptions httpClientOptions;
+    // One client per resource, used from every event loop that serves a request: created in doStart(), closed in doStop().
+    private final AtomicReference<HttpClient> httpClient = new AtomicReference<>();
 
     private ApplicationContext applicationContext;
 
@@ -78,7 +79,13 @@ public class HttpAuthenticationProviderResource
         // URI.getHost does not support '_' in the name, so we are using an intermediate URL to get the final host
         String host = url.getHost();
 
-        httpClientOptions = new HttpClientOptions().setDefaultPort(port).setDefaultHost(host).setIdleTimeout(60).setConnectTimeout(10000);
+        HttpClientOptions httpClientOptions = new HttpClientOptions()
+            .setDefaultPort(port)
+            .setDefaultHost(host)
+            .setIdleTimeout(60)
+            .setConnectTimeout(CONNECT_TIMEOUT)
+            .setMaxPoolSize(MAX_POOL_SIZE)
+            .setMaxWaitQueueSize(MAX_WAIT_QUEUE_SIZE);
 
         if (configuration().isUseSystemProxy()) {
             httpClientOptions.setProxyOptions(getSystemProxyOptions());
@@ -90,33 +97,41 @@ public class HttpAuthenticationProviderResource
         }
 
         userAgent = NodeUtils.userAgent(applicationContext.getBean(Node.class));
-        vertx = applicationContext.getBean(Vertx.class);
+        HttpClient previous = httpClient.getAndSet(applicationContext.getBean(Vertx.class).createHttpClient(httpClientOptions));
+        if (previous != null) {
+            close(previous);
+        }
     }
 
     @Override
     protected void doStop() throws Exception {
         super.doStop();
 
-        httpClients
-            .values()
-            .forEach(httpClient -> {
-                try {
-                    httpClient.close();
-                } catch (IllegalStateException ise) {
-                    logger.warn(ise.getMessage());
-                }
-            });
+        HttpClient client = httpClient.getAndSet(null);
+        if (client != null) {
+            close(client);
+        }
+    }
+
+    private void close(HttpClient client) {
+        client.close().onFailure(throwable -> logger.warn("Unable to close the HTTP client: {}", throwable.getMessage()));
     }
 
     @Override
     public void authenticate(String username, String password, ExecutionContext context, Handler<Authentication> handler) {
-        HttpClient httpClient = httpClients.computeIfAbsent(Vertx.currentContext(), __ -> vertx.createHttpClient(httpClientOptions));
+        HttpClient httpClient = this.httpClient.get();
+        if (httpClient == null) {
+            handleFailure(handler, new IllegalStateException("The HTTP authentication provider is not started"));
+            return;
+        }
 
         logger.debug("Authenticate user requesting {}", configuration().getUrl());
 
         RequestOptions requestOpts = new RequestOptions()
             .setAbsoluteURI(configuration().getUrl())
-            .setMethod(convert(configuration().getMethod()));
+            .setMethod(convert(configuration().getMethod()))
+            // Bounds the wait for a pooled connection; the response gets its own timeout once the request is sent.
+            .setTimeout(CONNECT_TIMEOUT);
 
         final Future<HttpClientRequest> futureRequest = httpClient.request(requestOpts);
         futureRequest.onFailure(throwable -> handleFailure(handler, throwable));
