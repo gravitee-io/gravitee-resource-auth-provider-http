@@ -124,54 +124,70 @@ public class HttpAuthenticationProviderResource
         futureRequest.onSuccess(httpClientRequest -> {
             // Connection is made, lets continue.
             final Future<HttpClientResponse> futureResponse;
-
-            context.getTemplateEngine().getTemplateContext().setVariable("username", username);
-            context.getTemplateEngine().getTemplateContext().setVariable("password", password);
-
-            httpClientRequest.setTimeout(30000L);
-            httpClientRequest.headers().add(HttpHeaders.USER_AGENT, userAgent);
-            httpClientRequest.headers().add("X-Gravitee-Request-Id", UUID.toString(UUID.random()));
-
-            // Merge headers with those from configuration and apply templating
-            if (configuration().getHeaders() != null) {
-                configuration()
-                    .getHeaders()
-                    .forEach(header -> {
-                        try {
-                            String extValue = (header.getValue() != null) ? context.getTemplateEngine().convert(header.getValue()) : null;
-                            if (extValue != null) {
-                                httpClientRequest.putHeader(header.getName(), extValue);
-                            }
-                        } catch (ExpressionEvaluationException ex) {
-                            // Do nothing
-                        }
-                    });
-            }
-
-            String body = null;
-
-            if (configuration().getBody() != null && !configuration().getBody().isEmpty()) {
-                try {
-                    // Body can be dynamically resolved using el expression.
-                    body = context.getTemplateEngine().getValue(configuration().getBody(), String.class);
-                } catch (ExpressionEvaluationException ex) {
-                    // Do nothing
-                }
-            }
-
-            // Check the resolved body before trying to send it.
-            if (body != null && !body.isEmpty()) {
-                httpClientRequest.headers().remove(HttpHeaders.TRANSFER_ENCODING);
-                httpClientRequest.putHeader(HttpHeaders.CONTENT_LENGTH, Integer.toString(body.length()));
-                futureResponse = httpClientRequest.send(Buffer.buffer(body));
-            } else {
-                futureResponse = httpClientRequest.send();
+            try {
+                futureResponse = send(httpClientRequest, username, password, context);
+            } catch (RuntimeException e) {
+                // e.g. a templated header value that Vert.x rejects: fail the attempt instead of leaving it pending.
+                httpClientRequest.reset(0, e);
+                handleFailure(handler, e);
+                return;
             }
 
             futureResponse
                 .onSuccess(httpResponse -> handleSuccess(context, handler, username, httpResponse))
                 .onFailure(throwable -> handleFailure(handler, throwable));
         });
+    }
+
+    private Future<HttpClientResponse> send(
+        HttpClientRequest httpClientRequest,
+        String username,
+        String password,
+        ExecutionContext context
+    ) {
+        context.getTemplateEngine().getTemplateContext().setVariable("username", username);
+        context.getTemplateEngine().getTemplateContext().setVariable("password", password);
+
+        httpClientRequest.setTimeout(30000L);
+        httpClientRequest.headers().add(HttpHeaders.USER_AGENT, userAgent);
+        httpClientRequest.headers().add("X-Gravitee-Request-Id", UUID.toString(UUID.random()));
+
+        // Merge headers with those from configuration and apply templating
+        if (configuration().getHeaders() != null) {
+            configuration()
+                .getHeaders()
+                .forEach(header -> {
+                    try {
+                        String extValue = (header.getValue() != null) ? context.getTemplateEngine().convert(header.getValue()) : null;
+                        if (extValue != null) {
+                            httpClientRequest.putHeader(header.getName(), extValue);
+                        }
+                    } catch (ExpressionEvaluationException ex) {
+                        // Do nothing
+                    }
+                });
+        }
+
+        // Vert.x sets the Content-Length from the encoded buffer: the body may hold multibyte characters, and a configured
+        // value must not override it.
+        httpClientRequest.headers().remove(HttpHeaders.CONTENT_LENGTH).remove(HttpHeaders.TRANSFER_ENCODING);
+
+        String body = null;
+
+        if (configuration().getBody() != null && !configuration().getBody().isEmpty()) {
+            try {
+                // Body can be dynamically resolved using el expression.
+                body = context.getTemplateEngine().getValue(configuration().getBody(), String.class);
+            } catch (ExpressionEvaluationException ex) {
+                // Do nothing
+            }
+        }
+
+        // Check the resolved body before trying to send it.
+        if (body != null && !body.isEmpty()) {
+            return httpClientRequest.send(Buffer.buffer(body));
+        }
+        return httpClientRequest.send();
     }
 
     private void handleSuccess(
@@ -201,6 +217,8 @@ public class HttpAuthenticationProviderResource
     }
 
     private void handleFailure(Handler<Authentication> handler, Throwable throwable) {
+        // The caller only sees a failed authentication: keep the cause, e.g. a rejected header or no connection available.
+        logger.warn("Unable to authenticate against {}: {}", configuration().getUrl(), throwable.toString());
         handler.handle(null);
     }
 
