@@ -16,6 +16,7 @@
 package io.gravitee.resource.authprovider.http;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -36,6 +37,7 @@ import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.internal.CloseFuture;
 import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.VertxInternal;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
@@ -49,17 +51,20 @@ import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationContext;
 
 /**
- * Guards the shared-client workaround of {@link HttpAuthenticationProviderResource}: the clients of a stopped resource
- * must leave the close future of the event loop contexts that created them, once their connections are closed.
+ * A resource holds one HTTP client for its whole life, whatever context serves the attempt, and releases it on stop:
+ * the clients of a stopped resource must leave the close futures they were registered on, once their connections are
+ * closed.
  */
 class HttpAuthenticationProviderResourceClientRetentionTest {
 
     private static final int REDEPLOYS = 10;
     private static final int EVENT_LOOPS = 2;
+    private static final int ATTEMPTS = 20;
 
     private Vertx vertx;
     private HttpServer server;
     private ExecutionContext executionContext;
+    private final AtomicInteger connections = new AtomicInteger();
     private final List<Context> eventLoops = new ArrayList<>();
 
     @BeforeEach
@@ -67,6 +72,7 @@ class HttpAuthenticationProviderResourceClientRetentionTest {
         vertx = Vertx.vertx();
         server = vertx
             .createHttpServer()
+            .connectionHandler(connection -> connections.incrementAndGet())
             .requestHandler(request -> request.response().end("ok"))
             .listen(0, "localhost")
             .await(10, TimeUnit.SECONDS);
@@ -107,6 +113,7 @@ class HttpAuthenticationProviderResourceClientRetentionTest {
             .stream()
             .map(context -> retained(closeFuture(context)))
             .toList();
+        int beforeOnVertx = retained(vertxCloseFuture());
         AtomicInteger authenticated = new AtomicInteger();
 
         // Each iteration mimics an API redeploy: a new resource authenticates once on every event loop, which creates its
@@ -127,6 +134,108 @@ class HttpAuthenticationProviderResourceClientRetentionTest {
             CloseFuture closeFuture = closeFuture(eventLoops.get(i));
             assertThat(awaitRetained(closeFuture, before.get(i)) - before.get(i)).as("clients left on event loop %d", i).isZero();
         }
+        assertThat(awaitRetained(vertxCloseFuture(), beforeOnVertx) - beforeOnVertx).as("clients left on vertx").isZero();
+    }
+
+    @Test
+    void should_reuse_one_client_for_requests_served_on_duplicated_contexts() throws Exception {
+        int beforeOnVertx = retained(vertxCloseFuture());
+        List<Integer> before = eventLoops
+            .stream()
+            .map(context -> retained(closeFuture(context)))
+            .toList();
+        HttpAuthenticationProviderResource resource = resource();
+        resource.start();
+
+        // The gateway serves every request on its own duplicate of the event loop context.
+        for (int i = 0; i < ATTEMPTS; i++) {
+            Context duplicate = ((ContextInternal) eventLoops.get(i % EVENT_LOOPS)).duplicate();
+            onContext(duplicate, () -> authenticate(resource)).await(10, TimeUnit.SECONDS);
+        }
+
+        int created = retained(vertxCloseFuture()) - beforeOnVertx;
+        for (int i = 0; i < EVENT_LOOPS; i++) {
+            created += retained(closeFuture(eventLoops.get(i))) - before.get(i);
+        }
+        assertThat(created).as("clients created for %d attempts", ATTEMPTS).isEqualTo(1);
+        resource.stop();
+    }
+
+    @Test
+    void should_reuse_connections_across_attempts() throws Exception {
+        HttpAuthenticationProviderResource resource = resource();
+        resource.start();
+
+        for (int i = 0; i < ATTEMPTS; i++) {
+            Context duplicate = ((ContextInternal) eventLoops.get(i % EVENT_LOOPS)).duplicate();
+            onContext(duplicate, () -> authenticate(resource)).await(10, TimeUnit.SECONDS);
+        }
+
+        // Sequential attempts never need more than one connection at a time; the pool keeps at most one per event loop.
+        assertThat(connections.get()).as("connections opened for %d attempts", ATTEMPTS).isBetween(1, EVENT_LOOPS);
+        resource.stop();
+    }
+
+    @Test
+    void should_close_client_on_stop() throws Exception {
+        int beforeOnVertx = retained(vertxCloseFuture());
+        HttpAuthenticationProviderResource resource = resource();
+        resource.start();
+        onContext(eventLoops.get(0), () -> authenticate(resource)).await(10, TimeUnit.SECONDS);
+
+        resource.stop();
+
+        assertThat(awaitRetained(vertxCloseFuture(), beforeOnVertx) - beforeOnVertx).as("clients left on vertx").isZero();
+        assertThatThrownBy(() -> onContext(eventLoops.get(0), () -> authenticate(resource)).await(10, TimeUnit.SECONDS))
+            .as("a stopped resource no longer authenticates")
+            .hasMessageContaining("authentication failed");
+    }
+
+    @Test
+    void should_not_leak_clients_when_restarted() throws Exception {
+        int beforeOnVertx = retained(vertxCloseFuture());
+        HttpAuthenticationProviderResource resource = resource();
+
+        // Stopping a resource that never started, then stopping it twice, must not fail.
+        resource.stop();
+        for (int i = 0; i < REDEPLOYS; i++) {
+            resource.start();
+            onContext(eventLoops.get(i % EVENT_LOOPS), () -> authenticate(resource)).await(10, TimeUnit.SECONDS);
+            resource.stop();
+            resource.stop();
+        }
+
+        assertThat(awaitRetained(vertxCloseFuture(), beforeOnVertx) - beforeOnVertx).as("clients left on vertx").isZero();
+    }
+
+    @Test
+    void should_fail_an_attempt_that_waits_too_long_for_a_connection() throws Exception {
+        // The authentication server accepts every request and never answers.
+        AtomicInteger pending = new AtomicInteger();
+        HttpServer silent = vertx
+            .createHttpServer()
+            .requestHandler(request -> pending.incrementAndGet())
+            .listen(0, "localhost")
+            .await(10, TimeUnit.SECONDS);
+        HttpAuthenticationProviderResource resource = resource(silent.actualPort());
+        resource.start();
+
+        // Every pooled connection is taken by an attempt waiting for its response.
+        for (int i = 0; i < HttpAuthenticationProviderResource.MAX_POOL_SIZE; i++) {
+            onContext(eventLoops.get(i % EVENT_LOOPS), () -> authenticate(resource));
+        }
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (pending.get() < HttpAuthenticationProviderResource.MAX_POOL_SIZE && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(pending).hasValue(HttpAuthenticationProviderResource.MAX_POOL_SIZE);
+
+        // The busy attempts only time out after 30 s: the next one must give up waiting for a connection well before.
+        assertThatThrownBy(() -> onContext(eventLoops.get(0), () -> authenticate(resource)).await(20, TimeUnit.SECONDS))
+            .as("an attempt waiting for a pooled connection fails before the busy ones time out")
+            .hasMessageContaining("authentication failed");
+        assertThat(pending).as("the waiting attempt never reached the server").hasValue(HttpAuthenticationProviderResource.MAX_POOL_SIZE);
+        resource.stop();
     }
 
     @Test
@@ -160,8 +269,12 @@ class HttpAuthenticationProviderResourceClientRetentionTest {
     }
 
     private HttpAuthenticationProviderResource resource() throws Exception {
+        return resource(server.actualPort());
+    }
+
+    private HttpAuthenticationProviderResource resource(int port) throws Exception {
         HttpAuthenticationProviderResourceConfiguration configuration = new HttpAuthenticationProviderResourceConfiguration();
-        configuration.setUrl("http://localhost:" + server.actualPort() + "/auth");
+        configuration.setUrl("http://localhost:" + port + "/auth");
         configuration.setMethod(io.gravitee.common.http.HttpMethod.POST);
         configuration.setCondition("{#authResponse.status == 200}");
 
@@ -181,6 +294,10 @@ class HttpAuthenticationProviderResourceClientRetentionTest {
         Promise<Void> done = Promise.promise();
         context.runOnContext(v -> action.get().onComplete(done));
         return done.future();
+    }
+
+    private CloseFuture vertxCloseFuture() {
+        return ((VertxInternal) vertx).closeFuture();
     }
 
     private static CloseFuture closeFuture(Context context) {
