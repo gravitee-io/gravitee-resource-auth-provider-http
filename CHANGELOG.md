@@ -1,3 +1,11 @@
+## [2.0.2](https://github.com/gravitee-io/gravitee-resource-auth-provider-http/compare/2.0.1...2.0.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* let Vert.x compute the Content-Length of the authentication request body ([3326de0](https://github.com/gravitee-io/gravitee-resource-auth-provider-http/commit/3326de0ed124b7b8a5431a84a04948c0394f815a))
+* reuse one HTTP client per resource instead of one per request ([fd03c9b](https://github.com/gravitee-io/gravitee-resource-auth-provider-http/commit/fd03c9baf4ff62e1633c601551e3cd630250b981))
+
 ## [2.0.1](https://github.com/gravitee-io/gravitee-resource-auth-provider-http/compare/2.0.0...2.0.1) (2026-10-22)
 
 
