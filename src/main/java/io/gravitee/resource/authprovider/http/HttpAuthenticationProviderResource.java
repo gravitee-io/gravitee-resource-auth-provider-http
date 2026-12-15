@@ -22,6 +22,10 @@ import io.gravitee.gateway.api.ExecutionContext;
 import io.gravitee.gateway.api.handler.Handler;
 import io.gravitee.node.api.Node;
 import io.gravitee.node.api.utils.NodeUtils;
+import io.gravitee.node.vertx.client.ssl.KeyStore;
+import io.gravitee.node.vertx.client.ssl.SslOptions;
+import io.gravitee.node.vertx.client.ssl.TrustStore;
+import io.gravitee.plugin.mappers.SslOptionsMapper;
 import io.gravitee.resource.authprovider.api.Authentication;
 import io.gravitee.resource.authprovider.api.AuthenticationProviderResource;
 import io.gravitee.resource.authprovider.http.configuration.HttpAuthenticationProviderResourceConfiguration;
@@ -93,13 +97,34 @@ public class HttpAuthenticationProviderResource
 
         // Use SSL connection if authorization schema is set to HTTPS
         if (HTTPS_SCHEME.equalsIgnoreCase(url.getProtocol())) {
-            httpClientOptions.setSsl(true).setVerifyHost(false).setTrustAll(true);
+            configureSsl(httpClientOptions, host);
         }
 
         userAgent = NodeUtils.userAgent(applicationContext.getBean(Node.class));
         HttpClient previous = httpClient.getAndSet(applicationContext.getBean(Vertx.class).createHttpClient(httpClientOptions));
         if (previous != null) {
             close(previous);
+        }
+    }
+
+    private void configureSsl(HttpClientOptions httpClientOptions, String host) {
+        SslOptions sslOptions = SslOptionsMapper.INSTANCE.map(configuration().getSslOptions());
+        if (sslOptions.isTrustAll() || !sslOptions.isHostnameVerifier()) {
+            logger.warn(
+                "HTTP authentication provider for {} is configured with trustAll={} and hostnameVerifier={}: the authentication server certificate is not fully verified",
+                host,
+                sslOptions.isTrustAll(),
+                sslOptions.isHostnameVerifier()
+            );
+        }
+
+        httpClientOptions.setSsl(true).setVerifyHost(sslOptions.isHostnameVerifier()).setTrustAll(sslOptions.isTrustAll());
+        try {
+            // Trust store: the authentication server certificate. Key store: the client certificate for mTLS.
+            sslOptions.trustStore().flatMap(TrustStore::trustOptions).ifPresent(httpClientOptions::setTrustOptions);
+            sslOptions.keyStore().flatMap(KeyStore::keyCertOptions).ifPresent(httpClientOptions::setKeyCertOptions);
+        } catch (KeyStore.KeyStoreCertOptionsException | TrustStore.TrustOptionsException e) {
+            throw new IllegalArgumentException(e.getMessage() + " for " + configuration().getUrl());
         }
     }
 

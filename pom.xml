@@ -40,6 +40,11 @@
         <gravitee-gateway-api.version>1.31.0</gravitee-gateway-api.version>
         <gravitee-node-api.version>1.20.1</gravitee-node-api.version>
         <gravitee-resource-auth-provider.version>1.3.0</gravitee-resource-auth-provider.version>
+        <!-- SSL settings: the versions shipped by APIM 4.10.x, the oldest line of this branch that provides them -->
+        <gravitee-node-vertx.version>7.28.2</gravitee-node-vertx.version>
+        <gravitee-plugin-common-configurations.version>1.0.2</gravitee-plugin-common-configurations.version>
+        <gravitee-plugin-common-configurations-maven-plugin.version>1.0.0</gravitee-plugin-common-configurations-maven-plugin.version>
+        <mapstruct.version>1.6.3</mapstruct.version>
 
         <json-schema-generator-maven-plugin.version>1.3.0</json-schema-generator-maven-plugin.version>
         <json-schema-generator-maven-plugin.outputDirectory>${project.build.directory}/schemas</json-schema-generator-maven-plugin.outputDirectory>
@@ -106,6 +111,34 @@
             <scope>provided</scope>
         </dependency>
 
+        <dependency>
+            <groupId>io.gravitee.node</groupId>
+            <artifactId>gravitee-node-vertx</artifactId>
+            <version>${gravitee-node-vertx.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- SSL settings shared with the other plugins (ssl block of the configuration and its form) -->
+        <dependency>
+            <groupId>io.gravitee.plugin</groupId>
+            <artifactId>gravitee-plugin-common-configurations</artifactId>
+            <version>${gravitee-plugin-common-configurations.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <!-- Name of the ssl property in the configuration; provided by the gateway -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <!-- Runtime of the SSL options mapper of gravitee-plugin-common-configurations -->
+        <dependency>
+            <groupId>org.mapstruct</groupId>
+            <artifactId>mapstruct</artifactId>
+            <version>${mapstruct.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
         <!-- HTTP client -->
         <dependency>
             <groupId>io.vertx</groupId>
@@ -129,6 +162,11 @@
             <groupId>org.assertj</groupId>
             <artifactId>assertj-core</artifactId>
             <version>${assertj.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
             <scope>test</scope>
         </dependency>
      </dependencies>
@@ -176,6 +214,26 @@
                         <phase>package</phase>
                         <goals>
                             <goal>single</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>io.gravitee.plugin</groupId>
+                <artifactId>gravitee-plugin-common-configurations-maven-plugin</artifactId>
+                <version>${gravitee-plugin-common-configurations-maven-plugin.version}</version>
+                <configuration>
+                    <includeArtifacts>
+                        <include>io.gravitee.plugin:gravitee-plugin-common-configurations</include>
+                    </includeArtifacts>
+                    <includeSchemas>
+                        <include>schemas/**/schema-form-*.json</include>
+                    </includeSchemas>
+                </configuration>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>common-schema-form-bundle</goal>
                         </goals>
                     </execution>
                 </executions>
