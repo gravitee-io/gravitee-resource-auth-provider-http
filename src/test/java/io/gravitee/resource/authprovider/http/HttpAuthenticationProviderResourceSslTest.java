@@ -16,6 +16,7 @@
 package io.gravitee.resource.authprovider.http;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -31,13 +32,16 @@ import io.gravitee.el.TemplateContext;
 import io.gravitee.el.TemplateEngine;
 import io.gravitee.gateway.api.ExecutionContext;
 import io.gravitee.node.api.Node;
+import io.gravitee.node.vertx.client.ssl.TrustStore;
 import io.gravitee.resource.api.AbstractConfigurableResource;
 import io.gravitee.resource.authprovider.api.Authentication;
 import io.gravitee.resource.authprovider.http.configuration.HttpAuthenticationProviderResourceConfiguration;
 import io.vertx.core.Vertx;
+import io.vertx.core.http.ClientAuth;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
-import io.vertx.core.net.PemKeyCertOptions;
+import io.vertx.core.http.HttpServerRequest;
+import io.vertx.core.net.SelfSignedCertificate;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -47,7 +51,9 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayNameGeneration;
 import org.junit.jupiter.api.DisplayNameGenerator;
@@ -55,51 +61,57 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationContext;
 
 /**
- * Starts the resource against an HTTPS authentication server whose certificate is self-signed and issued for
- * {@code localhost} only, and checks which SSL settings the HTTP client really uses.
+ * Starts the resource against HTTPS authentication servers whose certificates are self-signed and issued for
+ * {@code localhost} only, and checks which SSL settings the HTTP client really uses. The certificates are generated for
+ * each run: one for the servers, one the resource presents as its client certificate.
  */
 @DisplayNameGeneration(DisplayNameGenerator.ReplaceUnderscores.class)
 class HttpAuthenticationProviderResourceSslTest {
 
     private static final String WARNING = "the authentication server certificate is not fully verified";
     private static final ObjectMapper MAPPER = new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-    private static final Path SERVER_CERT = Path.of("src/test/resources/ssl/server-cert.pem");
-    private static final Path SERVER_KEY = Path.of("src/test/resources/ssl/server-key.pem");
+
+    private static SelfSignedCertificate serverCertificate;
+    private static SelfSignedCertificate clientCertificate;
 
     private Vertx vertx;
     private HttpServer httpsServer;
+    private HttpServer mutualTlsServer;
     private HttpServer httpServer;
     private final AtomicInteger received = new AtomicInteger();
     private ListAppender<ILoggingEvent> logs;
     private HttpAuthenticationProviderResource resource;
 
+    @BeforeAll
+    static void createCertificates() {
+        serverCertificate = SelfSignedCertificate.create("localhost");
+        clientCertificate = SelfSignedCertificate.create("client");
+    }
+
+    @AfterAll
+    static void deleteCertificates() {
+        serverCertificate.delete();
+        clientCertificate.delete();
+    }
+
     @BeforeEach
     void setUp() throws Exception {
         vertx = Vertx.vertx();
-        httpsServer =
-            vertx
-                .createHttpServer(
-                    new HttpServerOptions()
-                        .setSsl(true)
-                        .setKeyCertOptions(new PemKeyCertOptions().setCertPath(SERVER_CERT.toString()).setKeyPath(SERVER_KEY.toString()))
-                )
-                .requestHandler(this::answer)
-                .listen(0, "localhost")
-                .toCompletionStage()
-                .toCompletableFuture()
-                .get(10, TimeUnit.SECONDS);
-        httpServer =
-            vertx
-                .createHttpServer()
-                .requestHandler(this::answer)
-                .listen(0, "localhost")
-                .toCompletionStage()
-                .toCompletableFuture()
-                .get(10, TimeUnit.SECONDS);
+        httpsServer = listen(new HttpServerOptions().setSsl(true).setKeyCertOptions(serverCertificate.keyCertOptions()));
+        mutualTlsServer =
+            listen(
+                new HttpServerOptions()
+                    .setSsl(true)
+                    .setKeyCertOptions(serverCertificate.keyCertOptions())
+                    .setClientAuth(ClientAuth.REQUIRED)
+                    .setTrustOptions(clientCertificate.trustOptions())
+            );
+        httpServer = listen(new HttpServerOptions());
 
         logs = new ListAppender<>();
         logs.start();
@@ -118,29 +130,11 @@ class HttpAuthenticationProviderResourceSslTest {
     @Nested
     class Configuration {
 
-        @Test
-        void should_verify_certificate_and_hostname_without_ssl_block() throws Exception {
-            var configuration = MAPPER.readValue("{\"url\":\"https://localhost\"}", HttpAuthenticationProviderResourceConfiguration.class);
-
-            assertThat(configuration.getSslOptions().isTrustAll()).isFalse();
-            assertThat(configuration.getSslOptions().isHostnameVerifier()).isTrue();
-        }
-
-        @Test
-        void should_verify_certificate_and_hostname_when_ssl_is_null() throws Exception {
+        @ParameterizedTest(name = "ssl block: [{0}]")
+        @ValueSource(strings = { "", ",\"ssl\":null", ",\"ssl\":{}" })
+        void should_verify_certificate_and_hostname_by_default(String ssl) throws Exception {
             var configuration = MAPPER.readValue(
-                "{\"url\":\"https://localhost\",\"ssl\":null}",
-                HttpAuthenticationProviderResourceConfiguration.class
-            );
-
-            assertThat(configuration.getSslOptions().isTrustAll()).isFalse();
-            assertThat(configuration.getSslOptions().isHostnameVerifier()).isTrue();
-        }
-
-        @Test
-        void should_verify_certificate_and_hostname_with_an_empty_ssl_block() throws Exception {
-            var configuration = MAPPER.readValue(
-                "{\"url\":\"https://localhost\",\"ssl\":{}}",
+                "{\"url\":\"https://localhost\"" + ssl + "}",
                 HttpAuthenticationProviderResourceConfiguration.class
             );
 
@@ -151,7 +145,7 @@ class HttpAuthenticationProviderResourceSslTest {
         @Test
         void should_keep_explicit_ssl_settings() throws Exception {
             var configuration = MAPPER.readValue(
-                "{\"url\":\"https://localhost\"" + ssl(true, false, false) + "}",
+                "{\"url\":\"https://localhost\"" + ssl(true, false, "") + "}",
                 HttpAuthenticationProviderResourceConfiguration.class
             );
 
@@ -163,17 +157,10 @@ class HttpAuthenticationProviderResourceSslTest {
     @Nested
     class Without_ssl_settings {
 
-        @Test
-        void should_refuse_an_untrusted_authentication_server() throws Exception {
-            start(httpsUrl("localhost"), "");
-
-            assertThat(authenticate()).isEmpty();
-            assertThat(received).hasValue(0);
-        }
-
-        @Test
-        void should_refuse_an_untrusted_authentication_server_when_ssl_is_null() throws Exception {
-            start(httpsUrl("localhost"), ",\"ssl\":null");
+        @ParameterizedTest(name = "ssl block: [{0}]")
+        @ValueSource(strings = { "", ",\"ssl\":null" })
+        void should_refuse_an_untrusted_authentication_server(String ssl) throws Exception {
+            start(httpsUrl(httpsServer, "localhost"), ssl);
 
             assertThat(authenticate()).isEmpty();
             assertThat(received).hasValue(0);
@@ -181,14 +168,14 @@ class HttpAuthenticationProviderResourceSslTest {
 
         @Test
         void should_not_log_a_warning() throws Exception {
-            start(httpsUrl("localhost"), "");
+            start(httpsUrl(httpsServer, "localhost"), "");
 
             assertThat(warnings()).isEmpty();
         }
 
         @Test
         void should_still_reach_an_http_authentication_server() throws Exception {
-            start("http://localhost:" + httpServer.actualPort() + "/auth", "");
+            start(httpUrl(), "");
 
             assertThat(authenticate()).isPresent();
             assertThat(received).hasValue(1);
@@ -200,7 +187,7 @@ class HttpAuthenticationProviderResourceSslTest {
 
         @Test
         void should_reach_the_trusted_authentication_server() throws Exception {
-            start(httpsUrl("localhost"), ssl(false, true, true));
+            start(httpsUrl(httpsServer, "localhost"), ssl(false, true, trustStore()));
 
             assertThat(authenticate()).isPresent();
             assertThat(received).hasValue(1);
@@ -209,7 +196,7 @@ class HttpAuthenticationProviderResourceSslTest {
         @Test
         void should_refuse_a_trusted_certificate_issued_for_another_host() throws Exception {
             // The certificate names localhost only: 127.0.0.1 is the same server under a name the certificate does not hold.
-            start(httpsUrl("127.0.0.1"), ssl(false, true, true));
+            start(httpsUrl(httpsServer, "127.0.0.1"), ssl(false, true, trustStore()));
 
             assertThat(authenticate()).isEmpty();
             assertThat(received).hasValue(0);
@@ -217,10 +204,51 @@ class HttpAuthenticationProviderResourceSslTest {
 
         @Test
         void should_accept_another_host_name_when_hostname_verification_is_disabled() throws Exception {
-            start(httpsUrl("127.0.0.1"), ssl(false, false, true));
+            start(httpsUrl(httpsServer, "127.0.0.1"), ssl(false, false, trustStore()));
 
             assertThat(authenticate()).isPresent();
             assertThat(received).hasValue(1);
+        }
+
+        @Test
+        void should_fail_to_start_with_a_trust_store_without_certificate() {
+            String emptyTrustStore = ",\"trustStore\":{\"type\":\"PEM\"}";
+            String url = httpsUrl(httpsServer, "localhost");
+
+            assertThatThrownBy(() -> start(url, ssl(false, true, emptyTrustStore)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(url)
+                .hasCauseInstanceOf(TrustStore.TrustOptionsException.class);
+        }
+
+        @Test
+        void should_fail_to_start_with_an_unreadable_trust_store() {
+            // Vert.x 4 reads the certificate when the client is created: the resource does not start, nothing is sent.
+            String unreadableTrustStore = ",\"trustStore\":{\"type\":\"PEM\",\"content\":\"not a certificate\"}";
+
+            assertThatThrownBy(() -> start(httpsUrl(httpsServer, "localhost"), ssl(false, true, unreadableTrustStore)))
+                .hasMessageContaining("BEGIN CERTIFICATE");
+            assertThat(received).hasValue(0);
+        }
+    }
+
+    @Nested
+    class With_a_key_store {
+
+        @Test
+        void should_present_the_client_certificate_to_the_authentication_server() throws Exception {
+            start(httpsUrl(mutualTlsServer, "localhost"), ssl(false, true, trustStore() + keyStore()));
+
+            assertThat(authenticate()).isPresent();
+            assertThat(received).hasValue(1);
+        }
+
+        @Test
+        void should_be_refused_by_a_server_requiring_a_client_certificate_without_key_store() throws Exception {
+            start(httpsUrl(mutualTlsServer, "localhost"), ssl(false, true, trustStore()));
+
+            assertThat(authenticate()).isEmpty();
+            assertThat(received).hasValue(0);
         }
     }
 
@@ -229,7 +257,7 @@ class HttpAuthenticationProviderResourceSslTest {
 
         @Test
         void should_reach_the_authentication_server_when_trust_all_is_enabled() throws Exception {
-            start(httpsUrl("localhost"), ssl(true, false, false));
+            start(httpsUrl(httpsServer, "localhost"), ssl(true, false, ""));
 
             assertThat(authenticate()).isPresent();
             assertThat(received).hasValue(1);
@@ -239,42 +267,69 @@ class HttpAuthenticationProviderResourceSslTest {
         @CsvSource({ "true, false", "true, true", "false, false" })
         void should_warn_when_certificate_or_hostname_verification_is_disabled(boolean trustAll, boolean hostnameVerifier)
             throws Exception {
-            start(httpsUrl("localhost"), ssl(trustAll, hostnameVerifier, false));
+            start(httpsUrl(httpsServer, "localhost"), ssl(trustAll, hostnameVerifier, ""));
 
             assertThat(warnings()).singleElement().asString().contains("trustAll=" + trustAll, "hostnameVerifier=" + hostnameVerifier);
         }
 
         @Test
         void should_not_warn_with_secure_settings() throws Exception {
-            start(httpsUrl("localhost"), ssl(false, true, true));
+            start(httpsUrl(httpsServer, "localhost"), ssl(false, true, trustStore()));
 
             assertThat(warnings()).isEmpty();
         }
 
         @Test
         void should_not_warn_for_an_http_authentication_server() throws Exception {
-            start("http://localhost:" + httpServer.actualPort() + "/auth", ssl(true, false, false));
+            start(httpUrl(), ssl(true, false, ""));
 
             assertThat(warnings()).isEmpty();
         }
     }
 
-    private void answer(io.vertx.core.http.HttpServerRequest request) {
+    private HttpServer listen(HttpServerOptions options) throws Exception {
+        return vertx
+            .createHttpServer(options)
+            .requestHandler(this::answer)
+            .listen(0, "localhost")
+            .toCompletionStage()
+            .toCompletableFuture()
+            .get(10, TimeUnit.SECONDS);
+    }
+
+    private void answer(HttpServerRequest request) {
         received.incrementAndGet();
         request.response().end("ok");
     }
 
-    private String httpsUrl(String host) {
-        return "https://" + host + ":" + httpsServer.actualPort() + "/auth";
+    private String httpUrl() {
+        return "http://localhost:" + httpServer.actualPort() + "/auth";
     }
 
-    private static String ssl(boolean trustAll, boolean hostnameVerifier, boolean withTrustStore) throws Exception {
-        String trustStore = withTrustStore
-            ? ",\"trustStore\":{\"type\":\"PEM\",\"content\":" +
-            MAPPER.writeValueAsString(Files.readString(SERVER_CERT, StandardCharsets.UTF_8)) +
+    private static String httpsUrl(HttpServer server, String host) {
+        return "https://" + host + ":" + server.actualPort() + "/auth";
+    }
+
+    private static String ssl(boolean trustAll, boolean hostnameVerifier, String stores) {
+        return ",\"ssl\":{\"trustAll\":" + trustAll + ",\"hostnameVerifier\":" + hostnameVerifier + stores + "}";
+    }
+
+    private static String trustStore() throws Exception {
+        return ",\"trustStore\":{\"type\":\"PEM\",\"content\":" + pem(serverCertificate.certificatePath()) + "}";
+    }
+
+    private static String keyStore() throws Exception {
+        return (
+            ",\"keyStore\":{\"type\":\"PEM\",\"certContent\":" +
+            pem(clientCertificate.certificatePath()) +
+            ",\"keyContent\":" +
+            pem(clientCertificate.privateKeyPath()) +
             "}"
-            : "";
-        return ",\"ssl\":{\"trustAll\":" + trustAll + ",\"hostnameVerifier\":" + hostnameVerifier + trustStore + "}";
+        );
+    }
+
+    private static String pem(String path) throws Exception {
+        return MAPPER.writeValueAsString(Files.readString(Path.of(path), StandardCharsets.UTF_8));
     }
 
     private void start(String url, String ssl) throws Exception {
