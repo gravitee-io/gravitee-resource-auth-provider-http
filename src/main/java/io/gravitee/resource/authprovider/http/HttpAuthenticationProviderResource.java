@@ -124,7 +124,7 @@ public class HttpAuthenticationProviderResource
             sslOptions.trustStore().flatMap(TrustStore::trustOptions).ifPresent(httpClientOptions::setTrustOptions);
             sslOptions.keyStore().flatMap(KeyStore::keyCertOptions).ifPresent(httpClientOptions::setKeyCertOptions);
         } catch (KeyStore.KeyStoreCertOptionsException | TrustStore.TrustOptionsException e) {
-            throw new IllegalArgumentException(e.getMessage() + " for " + configuration().getUrl());
+            throw new IllegalArgumentException(e.getMessage() + " for " + configuration().getUrl(), e);
         }
     }
 
