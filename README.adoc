@@ -18,8 +18,8 @@ Gravitee.io HTTP Authentication Provider resource is used to validate user's cre
 | Plugin version  | APIM             | Java version
 
 | 2.x             | 4.12.x and above | 21
-| 1.5.2 and upper | 4.10.x to 4.11.x | 21
-| 1.5.0 to 1.5.1  | 4.9.x to 4.11.x  | 21
+| 1.6.x           | 4.10.x to 4.11.x | 21
+| 1.5.x           | 4.9.x to 4.11.x  | 21
 | 1.0.x to 1.4.x  | 4.7.x to 4.11.x  | 11
 |===
 
