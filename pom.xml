@@ -245,6 +245,15 @@
                 <configuration>
                     <nodeVersion>12.13.0</nodeVersion>
                     <prettierJavaVersion>1.6.1</prettierJavaVersion>
+                    <!-- The parent checks **/*.json, which includes target/: the schema form bundled there is generated -->
+                    <inputGlobs combine.self="override">
+                        <inputGlob>src/main/java/**/*.java</inputGlob>
+                        <inputGlob>src/test/java/**/*.java</inputGlob>
+                        <inputGlob>src/**/*.json</inputGlob>
+                        <inputGlob>.github/*.json</inputGlob>
+                        <inputGlob>**/*.yaml</inputGlob>
+                        <inputGlob>**/*.yml</inputGlob>
+                    </inputGlobs>
                 </configuration>
                 <executions>
                     <execution>
