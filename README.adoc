@@ -67,7 +67,18 @@ You can configure the resource with the following options :
 ^.^|string
 ^.^|{#authResponse.status == 200}
 
+.^|ssl
+^.^|-
+|SSL settings used when the URL is HTTPS: `trustAll`, `hostnameVerifier`, `trustStore` (the authentication server certificate) and `keyStore` (a client certificate for mutual TLS). Without this block, the certificate and the hostname of the authentication server are verified against the JVM's default trust store.
+^.^|object
+^.^|`trustAll: false`, `hostnameVerifier: true`
+
 |===
+
+[NOTE]
+====
+The certificate and the hostname of an HTTPS authentication server are verified by default. An authentication server with a private or self-signed certificate needs an `ssl` block with a `trustStore`. Setting `trustAll: true` or `hostnameVerifier: false` turns the checks off and logs a warning when the resource starts.
+====
 
 
 [source, json]
