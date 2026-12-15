@@ -15,7 +15,9 @@
  */
 package io.gravitee.resource.authprovider.http.configuration;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import io.gravitee.common.http.HttpMethod;
+import io.gravitee.plugin.configurations.ssl.SslOptions;
 import io.gravitee.resource.api.ResourceConfiguration;
 import java.util.ArrayList;
 import java.util.List;
@@ -38,12 +40,28 @@ public class HttpAuthenticationProviderResourceConfiguration implements Resource
 
     private boolean useSystemProxy;
 
+    @JsonProperty("ssl")
+    private SslOptions sslOptions = defaultSslOptions();
+
     public boolean isUseSystemProxy() {
         return useSystemProxy;
     }
 
     public void setUseSystemProxy(boolean useSystemProxy) {
         this.useSystemProxy = useSystemProxy;
+    }
+
+    public SslOptions getSslOptions() {
+        return sslOptions;
+    }
+
+    public void setSslOptions(SslOptions sslOptions) {
+        // Without an ssl block, certificates and hostnames are verified. Disabling either check requires an explicit ssl block.
+        this.sslOptions = sslOptions == null ? defaultSslOptions() : sslOptions;
+    }
+
+    private static SslOptions defaultSslOptions() {
+        return SslOptions.builder().trustAll(false).hostnameVerifier(true).build();
     }
 
     public String getUrl() {
