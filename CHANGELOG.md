@@ -1,3 +1,17 @@
+# [1.6.0](https://github.com/gravitee-io/gravitee-resource-auth-provider-http/compare/1.5.1...1.6.0) (2026-12-16)
+
+
+### Bug Fixes
+
+* keep the cause when an SSL store cannot be loaded ([b7354c0](https://github.com/gravitee-io/gravitee-resource-auth-provider-http/commit/b7354c0d0e630fb4be4cebc2be32af79d0e5afde))
+* name the host, not the configured URL, when an SSL store cannot be loaded ([cd32d78](https://github.com/gravitee-io/gravitee-resource-auth-provider-http/commit/cd32d786a65c9ac10ce2b68140bb9219943d469f))
+* verify the authentication server certificate and hostname by default ([cd99f0a](https://github.com/gravitee-io/gravitee-resource-auth-provider-http/commit/cd99f0ab55178e1ac52a9b62dfa10a5c509ccaee))
+
+
+### Features
+
+* configure the SSL settings of the authentication server connection ([660f88c](https://github.com/gravitee-io/gravitee-resource-auth-provider-http/commit/660f88cce0360b1a4a439a7ca280ca6e8b3c725c))
+
 ## [1.5.1](https://github.com/gravitee-io/gravitee-resource-auth-provider-http/compare/1.5.0...1.5.1) (2026-12-09)
 
 
