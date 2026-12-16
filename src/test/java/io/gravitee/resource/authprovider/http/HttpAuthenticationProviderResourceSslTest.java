@@ -32,6 +32,7 @@ import io.gravitee.el.TemplateContext;
 import io.gravitee.el.TemplateEngine;
 import io.gravitee.gateway.api.ExecutionContext;
 import io.gravitee.node.api.Node;
+import io.gravitee.node.vertx.client.ssl.KeyStore;
 import io.gravitee.node.vertx.client.ssl.TrustStore;
 import io.gravitee.resource.api.AbstractConfigurableResource;
 import io.gravitee.resource.authprovider.api.Authentication;
@@ -212,16 +213,16 @@ class HttpAuthenticationProviderResourceSslTest {
         @Test
         void should_fail_to_start_with_a_trust_store_without_certificate() {
             String emptyTrustStore = ",\"trustStore\":{\"type\":\"PEM\"}";
-            String url = httpsUrl(httpsServer, "localhost");
 
-            assertThatThrownBy(() -> start(url, ssl(false, true, emptyTrustStore)))
+            assertThatThrownBy(() -> start(urlWithSecrets(httpsServer), ssl(false, true, emptyTrustStore)))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining(url)
+                .hasMessageEndingWith(" for localhost")
+                .hasMessageNotContaining("s3cr3t")
                 .hasCauseInstanceOf(TrustStore.TrustOptionsException.class);
         }
 
         @Test
-        void should_refuse_the_authentication_server_with_an_unreadable_trust_store() throws Exception {
+        void should_not_fall_back_to_trust_all_with_an_unreadable_trust_store() throws Exception {
             // Vert.x reads the certificate when it opens the connection: the attempt fails, nothing is sent.
             start(
                 httpsUrl(httpsServer, "localhost"),
@@ -242,6 +243,16 @@ class HttpAuthenticationProviderResourceSslTest {
 
             assertThat(authenticate()).isPresent();
             assertThat(received).hasValue(1);
+        }
+
+        @ParameterizedTest(name = "key store: [{0}]")
+        @ValueSource(strings = { "{\"type\":\"PEM\"}", "{\"type\":\"PEM\",\"certContent\":\"a certificate\"}" })
+        void should_fail_to_start_with_a_key_store_without_certificate_or_key(String keyStore) {
+            assertThatThrownBy(() -> start(urlWithSecrets(mutualTlsServer), ssl(false, true, trustStore() + ",\"keyStore\":" + keyStore)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageEndingWith(" for localhost")
+                .hasMessageNotContaining("s3cr3t")
+                .hasCauseInstanceOf(KeyStore.KeyStoreCertOptionsException.class);
         }
 
         @Test
@@ -299,6 +310,11 @@ class HttpAuthenticationProviderResourceSslTest {
 
     private String httpUrl() {
         return "http://localhost:" + httpServer.actualPort() + "/auth";
+    }
+
+    /** A URL holding credentials and a token, which must not end up in an error message. */
+    private static String urlWithSecrets(HttpServer server) {
+        return "https://user:s3cr3t@localhost:" + server.actualPort() + "/auth?token=s3cr3t";
     }
 
     private static String httpsUrl(HttpServer server, String host) {
